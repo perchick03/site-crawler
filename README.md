@@ -21,7 +21,7 @@ domains that reach it; Tavily ~1.5 cents per domain that reaches it.
 ## Install
 
 ```bash
-pip install git+https://github.com/<owner>/site-crawler.git
+pip install git+https://github.com/perchick03/site-crawler.git
 # or, from a clone:  pip install -e '.[test]'
 ```
 
