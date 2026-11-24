@@ -1,0 +1,216 @@
+"""Email and name predicates used by page extraction (stdlib `re` only).
+
+Which inboxes are generic/role addresses, placeholder or asset "emails" scraped from a page,
+and whether an address belongs to a given person's name.
+"""
+from __future__ import annotations
+
+import re
+import unicodedata
+
+# no empty labels: 'lisa@tipsytrip..com' (a page scrape) passed the old pattern and every paid finder after it
+# (2026-10-04: QuickEnrich rejected it → the run's anomaly gate tripped on every retry). 0 of 33K held addresses change.
+_EMAIL_PATTERN = re.compile(r"^[a-zA-Z0-9_%+\-]+(?:\.[a-zA-Z0-9_%+\-]+)*"
+                            r"@(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]*[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$")
+
+GENERIC_LOCALPARTS: frozenset[str] = frozenset({
+    "info", "contact", "hello", "hi", "admin", "office", "team", "sales",
+    "marketing", "support", "help", "service", "services", "enquiries",
+    "enquiry", "inquiries", "inquiry", "booking", "bookings", "reservation",
+    "reservations", "reserve", "hr", "jobs", "careers", "press", "media",
+    "pr", "legal", "accounts", "accounting", "billing", "finance", "ops",
+    "operations", "welcome", "mail", "email", "noreply", "no-reply",
+    "general", "main", "all", "everyone", "staff", "feedback", "contactus",
+    "tours", "travel", "bookme", "holidays", "reception",
+    # MEASURED 2026-09-06 (find_people, 1,000 travel-agency domains): page-record mailboxes that reached
+    # decision_makers.csv as people named "Explore", "Book", "Ask", "Kontakt", "Hola", "Biuro" —
+    # a call to action or a non-English contact word, never a given name.
+    "explore", "book", "ask", "plan", "go", "connect", "vacations", "vacation",
+    "kontakt", "contato", "contacto", "hola", "biuro", "gerencia", "reservas", "travelexpert",
+})
+
+# ⚠️ TWO role-inbox sets, deliberately NOT merged — they price a false positive differently.
+#   GENERIC_LOCALPARTS is the PARK set: `is_generic_inbox` parks a real lead on it
+#     (validate.py, deliverability.py), so widening it parks leads that should have shipped.
+#   ROLE_LOCALPARTS is the NAME-RECOVERY set: wider, because a false positive here only
+#     costs a blank first name (`first_name_from_localpart`), never a lead.
+ROLE_LOCALPARTS: frozenset[str] = GENERIC_LOCALPARTS | frozenset({
+    "group", "groups", "newsletter", "webmaster", "postmaster", "abuse", "tour", "dmc",
+    "holiday", "vacation", "vacations", "incoming", "receptive", "ground", "usa",
+    # MEASURED 2026-09-04 (travel-agency page-record backfill, 240 domains): mailboxes that came
+    # back as people named "Biz", "Suppliers", "Concierge" — a function, never a given name.
+    "biz", "business", "supplier", "suppliers", "vendor", "vendors", "partner", "partners",
+    "agent", "agents", "client", "clients", "customer", "customers", "customerservice",
+    "customercare", "care", "guest", "guests", "social", "corporate", "event", "events",
+    "concierge", "gm", "cruise", "cruises", "trip", "trips", "flight", "flights", "hotel",
+    "hotels", "leisure", "vip", "wedding", "weddings", "honeymoon", "honeymoons", "escapes",
+    "adventures", "getaways", "journeys", "dream", "dreams", "luxury", "member", "members",
+    "safari", "safaris", "us", "eu",          # us@ became a person named "Us" (stage B)
+    "shop", "store", "order", "orders",       # shop@ became "Shop" (stage C)
+})
+
+
+def is_generic_inbox(email: str) -> bool:
+    """True for role/catch-all inboxes (info@, sales@, bookings@, ...)."""
+    local = email.split("@", 1)[0] if "@" in email else ""
+    if not local:
+        return False
+    if local in GENERIC_LOCALPARTS:
+        return True
+    root = re.split(r"[.\-+]", local, maxsplit=1)[0]
+    return root in GENERIC_LOCALPARTS
+
+
+def first_name_from_localpart(email: str) -> str:
+    """Best-effort FIRST name from an email local-part, else '' (never guess blind).
+    ``yves@x``→``Yves`` · ``gisa.hanson@x``→``Gisa`` · ``info@x``→``''`` · ``bookings2@x``→``''``.
+    First non-role token wins (Western given-name-first order); non-Western order may be
+    wrong, which is why every hit is flagged for review."""
+    lp = re.sub(r"\d+", "", email.split("@")[0].lower())
+    names = [t for t in re.split(r"[._+\-]", lp) if t and t not in ROLE_LOCALPARTS]
+    if not names:
+        return ""
+    cand = names[0]
+    if cand.isalpha() and 2 <= len(cand) <= 15 and re.search(r"[aeiou]", cand):
+        return cand[:1].upper() + cand[1:]
+    return ""
+
+
+FREE_EMAIL_DOMAINS: frozenset[str] = frozenset({
+    "gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "icloud.com",
+    "aol.com", "live.com", "msn.com", "me.com", "mac.com", "protonmail.com",
+    "proton.me", "yandex.com", "mail.com", "gmx.com", "gmx.net",
+    # US ISP / regional-webmail — personal mailboxes, NEVER a company domain. Without these,
+    # domain-recover extracts e.g. owner@bellsouth.net → "bellsouth.net" as a fake practice site.
+    "bellsouth.net", "att.net", "sbcglobal.net", "comcast.net", "verizon.net", "cox.net",
+    "charter.net", "earthlink.net", "windstream.net", "mindspring.com", "roadrunner.com",
+    "frontier.com", "centurylink.net", "optonline.net", "netzero.net", "juno.com",
+    "bellsouth.com", "ameritech.net", "pacbell.net", "prodigy.net", "embarqmail.com",
+})
+
+# Personal-email PARENT suffixes whose every subdomain is personal (Road Runner ships regionals:
+# tampabay.rr.com, cfl.rr.com, …) — matched by suffix, not exact membership.
+_PERSONAL_EMAIL_SUFFIXES: tuple[str, ...] = (".rr.com",)
+
+
+def is_personal_email_domain(dom: str) -> bool:
+    """True if ``dom`` is a personal-webmail / ISP host (free-email set OR a personal parent
+    suffix) — i.e. never a company website. Use this over a bare ``in FREE_EMAIL_DOMAINS``
+    wherever a subdomain'd ISP host (``tampabay.rr.com``) must also be rejected."""
+    d = str(dom or "").strip().lower()
+    return bool(d) and (d in FREE_EMAIL_DOMAINS or d.endswith(_PERSONAL_EMAIL_SUFFIXES))
+
+
+# ── email SHAPE — junk that is not a contact at all (`email-shape` stage, T23) ─────────
+# Layering: these live HERE, not in page_record.py, because extraction and the pipeline
+# stage must share ONE definition. `page_record` imports them (the MIN_DESCRIPTION_CHARS
+# triplication lesson). Widened 2026-09-05 from the travel-agency page-cache audit, which found
+# 149 rows carrying an address the extraction-time regex let through.
+
+# Local parts and domains that ship with a template and are nobody's contact.
+# `filler@godaddy` is a live GoDaddy-builder site — working, so the
+# PARKED_PATTERNS crawl check is right not to fire; the address is still not a contact.
+_PLACEHOLDER_LOCAL = (r"user|you|your|name|first|firstname|lastname|email|e-?mail|username|"
+                      r"example|sample|test|demo|someone|somebody|no-?reply|donotreply|abc|xyz|"
+                      r"john\.?doe|jane\.?doe|address|filler|"
+                      # MEASURED 2026-09-05 (travel-agency list, 8,704 records): every one of these shipped
+                      # as a "person" because the old regex stopped at the line above.
+                      r"mymail|myemail|youremail|yourmail|votre|template|placeholder|changeme|yourname")
+_PLACEHOLDER_DOMAIN = (r"domain|example|yourdomain|yoursite|email|sentry|test|localhost|sample|"
+                       r"godaddy|"
+                       r"mailservice|address|adresse|yourcompany|mycompany")
+EMAIL_PLACEHOLDER_RE = re.compile(rf"(?i)^(?:{_PLACEHOLDER_LOCAL})@|@(?:{_PLACEHOLDER_DOMAIN})\.")
+# Asset filenames and tracking pixels that match the email shape.
+EMAIL_ASSET_RE = re.compile(r"\.(png|jpe?g|gif|svg|webp|css|js)$", re.I)
+
+# Social/profile hosts that are never a real company domain. Used by `normalize` (blank a
+# social "website" so the gate rejects it as missing-domain), by `domain-recover` (don't
+# recover a social URL as a company domain) and by `is_platform_email` below.
+SOCIAL_HOSTS: frozenset[str] = frozenset({
+    "instagram.com", "facebook.com", "m.facebook.com", "linkedin.com", "twitter.com",
+    "x.com", "t.me", "youtube.com", "tiktok.com", "pinterest.com", "wa.me", "threads.net",
+})
+
+# Hosts whose mail is the PLATFORM's, never the business's: the socials above plus the
+# site builders, monitoring and vocabulary hosts an extractor scrapes out of page chrome.
+# Suffix-matched, so `sentry.wixpress.com` and `noreply.shopify.com` are covered.
+_PLATFORM_EMAIL_SUFFIXES: tuple[str, ...] = tuple(sorted(SOCIAL_HOSTS)) + (
+    "wix.com", "wixpress.com", "squarespace.com", "weebly.com", "wordpress.com",
+    "wordpress.org", "godaddy.com", "shopify.com", "webflow.com", "duda.co", "jimdo.com",
+    "sentry.io", "schema.org", "w3.org", "gstatic.com", "googleapis.com", "cloudflare.com",
+)
+
+
+# Junk words that are placeholder-y ANYWHERE in the local part, not just as its first token
+# (`template.placeholder@gmail.com`). Deliberately tiny and unambiguous — `name` and `first`
+# live in _PLACEHOLDER_LOCAL above and must NOT be here, or `name.surname@realco.com` dies.
+_PLACEHOLDER_TOKENS: frozenset[str] = frozenset({
+    "placeholder", "changeme", "yourname", "youremail", "yourmail", "mymail", "myemail",
+    "dummy", "lorem", "ipsum",
+})
+
+
+def is_placeholder_email(email: str) -> bool:
+    """True for a template/demo address that is nobody's contact (``youremail@address.com``,
+    ``filler@godaddy.com``) or an asset filename read as an address."""
+    addr = str(email or "").strip().lower()
+    if "@" not in addr:
+        return False
+    if EMAIL_PLACEHOLDER_RE.search(addr) or EMAIL_ASSET_RE.search(addr):
+        return True
+    local = addr.split("@", 1)[0]
+    return any(tok in _PLACEHOLDER_TOKENS for tok in re.split(r"[._+\-]", local))
+
+
+def is_platform_email(email: str) -> bool:
+    """True when the address belongs to a social network, site builder or monitoring host
+    rather than to the business (``x@facebook.com``, ``y@sentry.wixpress.com``)."""
+    dom = str(email or "").strip().lower().split("@")[-1]
+    if not dom or "@" not in str(email or ""):
+        return False
+    return dom in SOCIAL_HOSTS or dom.endswith(tuple("." + s for s in _PLATFORM_EMAIL_SUFFIXES)) \
+        or dom in _PLATFORM_EMAIL_SUFFIXES
+
+
+def email_claims_name(name: str, email: str) -> bool:
+    """Does this address belong to this name? Local part vs first / last / first+last /
+    initial+last / first+initial. Strict — a wrong pairing puts a real person's name on
+    someone else's inbox. Shared by page_record's card rule + ``_attach_emails`` and by the
+    ``email-shape`` stage's free half of the name↔email check (it narrows what the LLM rung
+    is paid to judge; a ``False`` here means "unproven", NOT "wrong")."""
+    parts = [x for x in re.split(r"[^a-z]+", str(name or "").lower()) if x]
+    if len(parts) < 2:
+        return False
+    first, last = parts[0], parts[-1]
+    local = re.sub(r"[^a-z]", "", str(email or "").split("@", 1)[0].lower())
+    return bool(local) and local in {first, last, first + last, last + first,
+                                     first[0] + last, first + last[0]}
+
+
+_NAME_TOKEN = re.compile(r"[\W\d_]+")
+
+
+def fold_accents(s: str) -> str:
+    """``Quiñónez`` → ``Quinonez``. Fold BOTH sides before comparing a name with page/SERP text —
+    a folded token cannot match an accented haystack."""
+    return "".join(c for c in unicodedata.normalize("NFKD", s or "") if not unicodedata.combining(c))
+
+
+def name_tokens(s: str) -> list[str]:
+    """Letter tokens of a name (or any text), accent-folded, lowercased, single letters dropped.
+
+    ⚠️ Accents are FOLDED, never split on. The old `[^A-Za-z]+` split cut `Quiñónez` into
+    `['qui', 'nez']` and `Sebastián` into `['sebasti']`, so every phrase/substring check on an
+    accented name failed — in `same_person` and in the SERP finder's grounding (MEASURED
+    2026-09-11, an internal run log). Letters of other scripts survive as
+    tokens (`靜芳 蔡` → `['靜芳']`; single glyphs drop with the single-letter rule, as before).
+    """
+    return [t for t in _NAME_TOKEN.split(fold_accents(s).lower()) if len(t) > 1]
+
+
+def same_person(a: str, b: str) -> bool:
+    """Surname + first initial: ``Jen BoisClaire`` == ``Jennifer BoisClaire``. Token overlap scored
+    that pair as two people in the first find-people bake-off. Shared by the serper finder's
+    grounding and by ``people_from_cache``'s cross-source merge."""
+    ta, tb = name_tokens(a), name_tokens(b)
+    return bool(ta and tb) and ta[-1] == tb[-1] and ta[0][0] == tb[0][0]

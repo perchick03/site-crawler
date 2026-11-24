@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "site-crawler"
+version = "0.1.0"
+description = "Company-website crawler: a cheap-first engine ladder (urllib -> Jina -> Tavily) that returns page text, people and emails. Standard library only."
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+site-crawler = "site_crawler.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["site_crawler*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
