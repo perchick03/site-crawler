@@ -29,6 +29,7 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from site_crawler.core import (
+    more_pages,
     USER_AGENT,
     TRANSPORT_ERRORS,
     CrawlResult,
@@ -241,7 +242,8 @@ def discover_contact_links(base: str, home_html: str,
 
 
 def _crawl_one(base: str, about_paths: list[str], timeout_s: int,
-               people_groups: list[tuple[str, list[str]]] | None = None) -> DomainCrawl:
+               people_groups: list[tuple[str, list[str]]] | None = None,
+               extra_pages: int = 0) -> DomainCrawl:
     base = base.rstrip("/")
     home_url = base + "/"
     t0 = time.time()
@@ -280,18 +282,20 @@ def _crawl_one(base: str, about_paths: list[str], timeout_s: int,
     if people_groups is not None:
         find_people(dc, people_groups, tried, fetch=lambda u: _fetch_result(u, timeout_s),
                     budget=PEOPLE_PAGE_BUDGET, t0=t0)
+    more_pages(dc, extra_pages, fetch=lambda u: _fetch_result(u, timeout_s))
     return dc
 
 
 def crawl_one(base: str, about_paths: list[str], *, timeout_s: int = 12,
-              people_groups: list[tuple[str, list[str]]] | None = None) -> DomainCrawl:
+              people_groups: list[tuple[str, list[str]]] | None = None,
+              extra_pages: int = 0) -> DomainCrawl:
     """ONE domain, under the per-IP cap. The streaming orchestrator's entry point; free."""
     base = normalize_base(base)
     gate = _ip_gate(base)
     if gate is None:
-        return _crawl_one(base, about_paths, timeout_s, people_groups)
+        return _crawl_one(base, about_paths, timeout_s, people_groups, extra_pages)
     with gate:
-        return _crawl_one(base, about_paths, timeout_s, people_groups)
+        return _crawl_one(base, about_paths, timeout_s, people_groups, extra_pages)
 
 
 def _fetch_result(url: str, timeout_s: int) -> CrawlResult:

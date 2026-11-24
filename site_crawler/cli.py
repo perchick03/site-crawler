@@ -3,6 +3,7 @@
     site-crawler crawl domains.csv                    # free tier + Jina (+ Tavily if keyed)
     site-crawler crawl domains.csv --find-people      # also open team/contact pages for people
     site-crawler crawl domains.txt --free-only        # plain fetch only, $0
+    site-crawler crawl domains.csv --pages 5          # + up to 5 more of each site's pages (text kept)
     site-crawler show acme.com                        # print one cached record's text
     site-crawler report                               # per-engine win rates over every run
 
@@ -11,7 +12,8 @@ Output (in --out-dir, default ./out):
     companies.csv  one row per domain: status, engines tried, company name, description,
                    general emails, phone, socials, people count, page text
     people.csv     one row per person found on the site (name, title, email, linkedin, page)
-Every domain's full record is cached at <cache-dir>/<project>/pages/<domain>.json; a cached
+Every domain's full record (every fetched page's text + what was extracted) is cached at
+<cache-dir>/<project>/pages/<domain>.json; <cache-dir> is $PAGE_CACHE_DIR, else ./cache. A cached
 domain is never re-fetched (cost $0) unless --refresh. Dead domains (no DNS, 404, parked) are
 remembered in <cache-dir>/<project>/ledger.jsonl and skipped on re-runs.
 """
@@ -30,7 +32,7 @@ from urllib.parse import urlparse
 from site_crawler import core, page_record, spend_guard
 from site_crawler.env import load_env
 
-COMPANY_COLS = ["domain", "status", "engines", "company_name", "description", "business_type",
+COMPANY_COLS = ["domain", "status", "engines", "pages", "company_name", "description", "business_type",
                 "emails", "phone", "linkedin", "facebook", "instagram", "people", "redirected_to",
                 "text"]
 PAID_ENGINES = {"jina-direct", "jina-browser", "tavily-extract"}
@@ -77,6 +79,7 @@ def _company_row(domain: str, status: str, engines: list[str], rec: dict | None)
         phone=cd.get("phone", ""), linkedin=social.get("company_linkedin", ""),
         facebook=social.get("company_facebook", ""), instagram=social.get("company_instagram", ""),
         people=len(page_record.people(rec)),
+        pages=len((rec.get("website") or {}).get("pages") or {}),
         redirected_to=(rec.get("website") or {}).get("redirected_to", ""),
         text=re.sub(r"\n\s*\n+", "\n\n", page_record.record_text(rec)).strip(),
     )
@@ -124,6 +127,7 @@ def cmd_crawl(a: argparse.Namespace) -> int:
             csv_path=Path(a.input), niche=a.project, timeout_s=a.timeout, workers=a.workers,
             disable_engines=sorted(off), cache_root=cache_root,
             people_groups=core.people_groups_from(None) if a.find_people else None,
+            extra_pages=a.pages,
         )
 
     companies, people = [], []
@@ -160,9 +164,11 @@ def cmd_report(a: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_env()          # before argparse: PAGE_CACHE_DIR may come from .env
     p = argparse.ArgumentParser(prog="site-crawler", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--cache-dir", default="cache", help="where page records live (default ./cache)")
+    p.add_argument("--cache-dir", default=os.environ.get("PAGE_CACHE_DIR") or "cache",
+                   help="where page records live (default $PAGE_CACHE_DIR, else ./cache)")
     p.add_argument("--project", default="default", help="cache namespace, e.g. one per list")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -172,6 +178,8 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--out-dir", default="out")
     c.add_argument("--find-people", action="store_true",
                    help="also open about/team/contact pages to find people")
+    c.add_argument("--pages", type=int, default=0, metavar="N",
+                   help="also follow up to N of the homepage's own links per site and keep their text")
     c.add_argument("--free-only", action="store_true", help="plain fetch only, no Jina/Tavily")
     c.add_argument("--skip", help="comma list of engines to skip: jina-direct,jina-browser,tavily-extract")
     c.add_argument("--refresh", action="store_true", help="re-fetch domains already cached")

@@ -290,6 +290,8 @@ class DomainCrawl:
     # text discarded); `.about` stays the single slot the LLM merge reads, so a crawl
     # that leaves these empty is byte-identical to one that never looked.
     extra: list[CrawlResult] = field(default_factory=list)
+    # --pages N only. More of the site's own pages, followed from the homepage's links, text KEPT.
+    more: list[CrawlResult] = field(default_factory=list)
     # {"fetched": [every url tried], "extra": [the people-crawl urls], "groups": {group: url},
     #  "satisfied": bool, "secs": float, "bytes": int} — lands in website.crawl.
     stats: dict = field(default_factory=dict)
@@ -1186,6 +1188,42 @@ def find_people(dc: DomainCrawl, groups: list[tuple[str, list[str]]], tried: lis
                 "secs": round(time.time() - t0, 2), "bytes": nbytes}
 
 
+_SKIP_EXT = re.compile(r"\.(?:pdf|jpe?g|png|gif|svg|webp|zip|docx?|xlsx?|pptx?|mp[34]|mov|css|js|xml|ics)$", re.I)
+
+
+def more_pages(dc: DomainCrawl, n: int, *, fetch: Callable[[str], CrawlResult]) -> None:
+    """Follow up to ``n`` of the homepage's own links (in page order, so the nav comes first) and
+    keep every viable page's TEXT in ``dc.more``. ENGINE-AGNOSTIC like ``find_people``: ``fetch`` is
+    the caller's one-URL fetcher. Skips pages already fetched, files (pdf/images/…), other hosts and
+    deep paths (> 4 segments: blog posts, not site sections). Stops on the first transport error.
+
+    ponytail: one hop from the homepage only, ~n fetches max. A full-site spider (sitemap.xml,
+    depth > 1) is the upgrade path if one hop proves too shallow."""
+    if n <= 0:
+        return
+    base = dc.base
+    have = [dc.home] + ([dc.about] if dc.about else []) + list(dc.extra)
+    seen = {r.url.rstrip("/") for r in have} | {u.rstrip("/") for u in dc.stats.get("fetched", [])}
+    seen.add(base.rstrip("/"))
+    picked: list[str] = []
+    for u in page_links(dc.home, base):
+        u = u.split("#", 1)[0].split("?", 1)[0].rstrip("/")
+        path = urlparse(u).path
+        if (not u or u in seen or not same_host(u, base) or _SKIP_EXT.search(path)
+                or len([t for t in path.split("/") if t]) > 4):
+            continue
+        seen.add(u)
+        picked.append(u)
+        if len(picked) >= n:
+            break
+    for u in picked:
+        cand = fetch(u)
+        if (cand.error or "").split(":", 1)[0] in TRANSPORT_ERRORS:
+            break
+        if not cand.error and (cand.content or "").strip() and not is_bot_check(cand.content):
+            dc.more.append(cand)
+
+
 def redirect_host(domain: str, final_url: str) -> str:
     """The host a homepage fetch landed on when it is ANOTHER site, else "".
 
@@ -1206,8 +1244,8 @@ def record_from_crawl(domain: str, dc: DomainCrawl) -> dict:
     the LLM stays identical to what the old merged .md carried — remove it here when
     merge_homepage_about goes, not before, or every page_summary shifts at once.
 
-    ``dc.extra`` (the people crawl's team/contact pages) is filed with
-    ``keep_text=False`` — THE one place their text is discarded.
+    ``dc.extra`` (the people crawl's team/contact pages) and ``dc.more`` (``--pages N``) are
+    filed with their text KEPT, so the cache holds every page fetched (for an LLM pass later).
     """
     rec = new_record(domain)
     about_text = dc.about.content if dc.about else ""
@@ -1224,9 +1262,9 @@ def record_from_crawl(domain: str, dc: DomainCrawl) -> dict:
                  fmt=result_format(dc.about), status=dc.about.status_code,
                  engine=dc.about.engine, description=dc.about.description,
                  company_name=dc.about.company_name)
-    for r in dc.extra:
+    for r in [*dc.extra, *dc.more]:
         add_page(rec, r.url, text=r.content, html=r.html, fmt=result_format(r),
-                 status=r.status_code, engine=r.engine, keep_text=False,
+                 status=r.status_code, engine=r.engine,
                  description=r.description, company_name=r.company_name)
     if dc.stats:
         rec["website"]["crawl"] = dict(dc.stats)
@@ -1294,6 +1332,7 @@ def enrich_batch(  # pylint: disable=too-many-arguments,too-many-locals,too-many
     about_paths: list[str] | None = None,
     disable_engines: Iterable[str] | None = None,
     people_groups: list[tuple[str, list[str]]] | None = None,
+    extra_pages: int = 0,
     llm_call_for: Callable[[str], Callable[[str], dict[str, str]] | None] | None = None,
     cache_root: Path = Path("cache"),
     on_result: Callable[[DomainResult], None] | None = None,
@@ -1319,6 +1358,9 @@ def enrich_batch(  # pylint: disable=too-many-arguments,too-many-locals,too-many
     dropped) — e.g. ``["jina-browser", "tavily-extract"]`` for a fast cheap-only pass,
     leaving the failures in the ledger for a later recovery run. Unioned with the
     global ``CRAWL_DISABLED_ENGINES`` env var.
+
+    ``extra_pages`` > 0 also follows that many of the homepage's own links and keeps their text
+    (``more_pages``). Same engines as ``people_groups``; tavily returns the homepage only.
 
     ``people_groups`` (non-``None`` = the --find-people flag is ON; see
     ``people_groups_from``) makes the seed engine also open the team/contact pages for
@@ -1381,6 +1423,8 @@ def enrich_batch(  # pylint: disable=too-many-arguments,too-many-locals,too-many
         # too: PLAYBOOK.md §"Known ceilings"; evidence in an internal run log.
         if people_groups is not None and getattr(engine, "SUPPORTS_FIND_PEOPLE", False):
             kw["people_groups"] = people_groups
+        if extra_pages and getattr(engine, "SUPPORTS_FIND_PEOPLE", False):
+            kw["extra_pages"] = extra_pages     # same engines: a one-URL fetcher + link discovery
         base = normalize_base(domain)
         t0 = time.time()
         one = getattr(engine, "crawl_one", None)

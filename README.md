@@ -30,6 +30,7 @@ Python 3.10+. Put your keys in a `.env` in the folder you run from (see `.env.ex
 ```
 JINA_AI_API_KEY=...      # https://jina.ai  — the recovery tier (strongly recommended)
 TAVILY_API_KEY=...       # https://tavily.com — optional last resort
+PAGE_CACHE_DIR=...       # optional: where page records are stored (default ./cache)
 ```
 
 A missing key just skips that tier (it says so when the run starts).
@@ -40,6 +41,7 @@ A missing key just skips that tier (it says so when the run starts).
 site-crawler crawl domains.csv                    # page text + company details
 site-crawler crawl domains.csv --find-people      # also open about/team/contact pages for people
 site-crawler crawl domains.txt --free-only        # $0: plain fetch only
+site-crawler crawl domains.csv --pages 5          # + up to 5 more of each site's own pages (services, pricing…)
 site-crawler crawl domains.csv --find-people --skip tavily-extract   # people runs: Tavily finds no people
 site-crawler show acme.com                        # the cached text of one site (--json for everything)
 site-crawler report                               # per-engine win rate / latency over all runs
@@ -52,15 +54,47 @@ Output in `./out/`:
 
 | file | one row per | columns |
 |---|---|---|
-| `companies.csv` | domain | status, engines tried, company_name, description, business_type, emails (general inboxes), phone, linkedin / facebook / instagram, people count, page text |
+| `companies.csv` | domain | status, engines tried, pages fetched, company_name, description, business_type, emails (general inboxes), phone, linkedin / facebook / instagram, people count, page text |
 | `people.csv` | person found | domain, first_name, last_name, title, email, linkedin, found_on (page), source |
 
 `status` is `ok` or why it failed: `dns_dead`, `http_error_404`, `parked`, `bot_check_page`,
 `exhausted: <last failure>` (every engine tried), … — the full list is `core.Status`.
 
-**Re-runs are free.** Every site's full record is cached at `cache/<project>/pages/<domain>.json`
-and never fetched again unless `--refresh`; dead domains are remembered in the ledger and skipped.
-Use `--project NAME` to keep separate lists apart.
+**Re-runs are free.** Every site's full record is cached at
+`$PAGE_CACHE_DIR/<project>/pages/<domain>.json` (default `./cache/…`) and never fetched again unless
+`--refresh`; dead domains are remembered in the ledger and skipped. Use `--project NAME` to keep
+separate lists apart.
+
+## The page cache — for your own LLM pass or extraction later
+
+The record keeps **the text of every page fetched** (homepage, about page, the team/contact pages
+`--find-people` opened, the extra pages `--pages N` followed), plus what was extracted from each:
+
+```json
+{"domain": "acme.com", "fetched_at": "...",
+ "people": [{"first_name", "last_name", "email", "title", "linkedin", "source", "info", "found_on"}],
+ "company_details": {"emails", "phone", "address", "social_media", "company_name", "business_type", "description"},
+ "website": {"pages": {"home":     {"url", "engine", "text", "emails", "phones", "links", "people", ...},
+                       "about-us": {...}, "services": {...}},
+             "crawl": {"fetched", "secs", ...}}}
+```
+
+So a later step never re-crawls: loop over the folder, hand `record_text(rec)` (all pages, one
+`=== PAGE (url) ===` banner each) to your model, or read `website.pages.<page>.links` / `.emails`
+for more fields. Text is capped per page; raw HTML is not stored.
+
+```python
+import json, pathlib
+from site_crawler import page_record
+for f in pathlib.Path("cache/default/pages").glob("*.json"):
+    rec = json.loads(f.read_text())
+    text = page_record.record_text(rec)        # -> your LLM prompt
+```
+
+**`--pages N`** follows up to N of the homepage's own links, in page order (so the menu comes
+first): same site only, no files (pdf/images), no deep paths like blog posts, stops if the host
+starts timing out. It works on the free tier and both Jina tiers; a Tavily-recovered site gets its
+homepage only. On Jina every extra page is billed (~770 tokens, ~$0.00004 each).
 
 **Spend is capped at $2 per run** by default. `CRAWL_SPEND_CAP=10` raises it,
 `CRAWL_ALLOW_SPEND=1` removes it. Every paid call is logged to `logs/costs-api.csv`.

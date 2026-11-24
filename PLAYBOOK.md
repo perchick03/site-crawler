@@ -153,7 +153,15 @@ throughput. A few status names (`browser_*`, `engine_crashed`) and their routes 
 
 ---
 
-## 6. Reading the ledger
+## 6. Extra pages (`core.more_pages`, `--pages N`)
+
+One hop from the homepage: the first N same-host links in page order (nav first), skipping pages
+already fetched, files, other hosts and paths deeper than 4 segments. Text is KEPT, as it is for
+the people pages. Engines: urllib and both Jina tiers (the ones with a one-URL fetcher); on Jina each
+page is billed. MEASURED 2026-11-24, 5 sites at `--pages 4`: 4-7 pages per site, no off-site or
+file links. Upgrade path if one hop is too shallow: read `sitemap.xml`, or follow depth 2.
+
+## 7. Reading the ledger
 
 Every attempt is appended to `<cache-dir>/<project>/ledger.jsonl`:
 `{run_id, domain, engine, engine_kwargs, status, duration_s, content_chars, cost_usd, attempt_n}`.

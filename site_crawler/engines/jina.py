@@ -29,6 +29,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from site_crawler.core import (
+    more_pages,
     FATAL_HTTP_CODES,
     USER_AGENT,
     CrawlResult,
@@ -316,7 +317,7 @@ def _fetch_home(base: str, key: str, mode: str, timeout_s: int,
 
 def _crawl_one(base: str, about_paths: list[str], key: str, mode: str, timeout_s: int,
                people_groups: list[tuple[str, list[str]]] | None = None,
-               ) -> tuple[DomainCrawl, int]:
+               extra_pages: int = 0) -> tuple[DomainCrawl, int]:
     base = base.rstrip("/")
     home_url = base + "/"
     t0 = time.time()
@@ -353,18 +354,21 @@ def _crawl_one(base: str, about_paths: list[str], key: str, mode: str, timeout_s
         # advantage is worth nothing here, while html's is exactly what the leg hunts.
         find_people(dc, people_groups, tried, fetch=_fetch_page,
                     budget=PEOPLE_PAGE_BUDGET, t0=t0)
+    more_pages(dc, extra_pages, fetch=_fetch_page)    # billed per page, like the about guesses
     return dc, tokens
 
 
 def crawl_one(base: str, about_paths: list[str], *, timeout_s: int = 25, mode: str = "direct",
-              people_groups: list[tuple[str, list[str]]] | None = None) -> tuple[DomainCrawl, int]:
+              people_groups: list[tuple[str, list[str]]] | None = None,
+              extra_pages: int = 0) -> tuple[DomainCrawl, int]:
     """ONE domain → (DomainCrawl, tokens billed). The streaming orchestrator's entry point.
     Honours the per-run spend cap per call (cheap). The CALLER sums the tokens and writes
     `log_cost(mode, total)` once — one cost row per engine per run, as the batch path does."""
     if mode not in ("direct", "browser"):
         raise ValueError(f"unknown jina mode: {mode!r} (expected 'direct' or 'browser')")
     require_spend("jina", f"crawl-{_engine_name(mode)}")
-    return _crawl_one(normalize_base(base), about_paths, _get_api_key(), mode, timeout_s, people_groups)
+    return _crawl_one(normalize_base(base), about_paths, _get_api_key(), mode, timeout_s, people_groups,
+                      extra_pages)
 
 
 def log_cost(mode: str, tokens: int, n_domains: int = 0) -> None:

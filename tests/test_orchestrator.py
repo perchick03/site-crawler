@@ -302,7 +302,7 @@ def test_people_satisfied_and_pooling_across_pages():
     assert core.people_satisfied(five) and not core.people_satisfied(five[:4])
 
 
-def test_record_from_crawl_files_people_pages_without_text():
+def test_record_from_crawl_keeps_people_page_text():
     home = CrawlResult(url="https://s.com/", success=True, content="home text " * 60,
                        status_code=200, error="", bot_blocked=False, elapsed_s=0.1,
                        engine="urllib", html="<p>home</p>")
@@ -317,9 +317,39 @@ def test_record_from_crawl_files_people_pages_without_text():
                             "groups": {"team": "https://s.com/meet-the-team"},
                             "satisfied": True, "secs": 1.2, "bytes": 99})
     rec = core.record_from_crawl("s.com", dc)
-    assert list(rec["website"]["pages"]) == ["home"]                 # text kept for the LLM…
-    assert [e["url"] for e in rec["website"]["scanned"]] == ["https://s.com/meet-the-team"]
-    assert "text" not in rec["website"]["scanned"][0]                # …never for a people page
+    assert list(rec["website"]["pages"]) == ["home", "meet-the-team"]  # every fetched page keeps its text
+    assert rec["website"]["pages"]["meet-the-team"]["text"] == "prose"
     assert rec["people"][0]["email"] == "sean@s.com" and rec["people"][0]["found_on"] == "meet-the-team"
     assert rec["website"]["crawl"]["groups"] == {"team": "https://s.com/meet-the-team"}
-    assert "meet-the-team" not in core.record_text(rec)              # page_summary input unchanged
+    assert "=== MEET-THE-TEAM" in core.record_text(rec)
+
+
+def _res(url, content="page text " * 60, html="", error=""):
+    return CrawlResult(url=url, success=not error, content=content, status_code=200, error=error,
+                       bot_blocked=False, elapsed_s=0.0, engine="urllib", html=html)
+
+
+def test_more_pages_follows_own_links_and_keeps_text():
+    home = _res("https://s.com/", html=(
+        '<a href="/services">s</a><a href="/pricing#x">p</a><a href="/about">a</a>'
+        '<a href="/brochure.pdf">b</a><a href="https://other.com/x">o</a>'
+        '<a href="/blog/2024/05/01/a-long-post">deep</a><a href="/faq">f</a>'))
+    about = _res("https://s.com/about")
+    dc = DomainCrawl(base="https://s.com", home=home, about=about, error="")
+    fetched = []
+    core.more_pages(dc, 2, fetch=lambda u: fetched.append(u) or _res(u))
+    assert fetched == ["https://s.com/services", "https://s.com/pricing"]   # nav order, about/pdf/off-site/deep skipped
+    rec = core.record_from_crawl("s.com", dc)
+    assert {"home", "about", "services", "pricing"} <= set(rec["website"]["pages"])
+    assert "=== SERVICES" in core.record_text(rec)
+
+
+def test_more_pages_stops_on_transport_error_and_drops_bot_walls():
+    home = _res("https://s.com/", html='<a href="/a">a</a><a href="/b">b</a><a href="/c">c</a>')
+    dc = DomainCrawl(base="https://s.com", home=home, about=None, error="")
+    answers = {"https://s.com/a": _res("https://s.com/a", content="Just a moment... verifying you are human"),
+               "https://s.com/b": _res("https://s.com/b", error="timeout"),
+               "https://s.com/c": _res("https://s.com/c")}
+    fetched = []
+    core.more_pages(dc, 5, fetch=lambda u: fetched.append(u) or answers[u])
+    assert fetched == ["https://s.com/a", "https://s.com/b"] and dc.more == []
