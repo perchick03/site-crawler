@@ -30,10 +30,12 @@ Python 3.10+. Put your keys in a `.env` in the folder you run from (see `.env.ex
 ```
 JINA_AI_API_KEY=...      # https://jina.ai  — the recovery tier (strongly recommended)
 TAVILY_API_KEY=...       # https://tavily.com — optional last resort
+OPENROUTER_API_KEY=...   # optional: the Jev page-status check (https://openrouter.ai)
 PAGE_CACHE_DIR=...       # optional: where page records are stored (default ./cache)
 ```
 
-A missing key just skips that tier (it says so when the run starts).
+A missing key just skips that tier or check (it says so when the run starts). The MX check needs the
+`dig` command (`brew install bind` / `apt install dnsutils`); without it, it is skipped.
 
 ## Use
 
@@ -54,7 +56,7 @@ Output in `./out/`:
 
 | file | one row per | columns |
 |---|---|---|
-| `companies.csv` | domain | status, engines tried, pages fetched, company_name, description, business_type, emails (general inboxes), phone, linkedin / facebook / instagram, people count, page text |
+| `companies.csv` | domain | status, page_status, page_kind, mx, copyright_year, engines tried, pages fetched, company_name, description, business_type, emails (general inboxes), phone, linkedin / facebook / instagram, people count, page text |
 | `people.csv` | person found | domain, first_name, last_name, title, email, linkedin, found_on (page), source |
 
 `status` is `ok` or why it failed: `dns_dead`, `http_error_404`, `parked`, `bot_check_page`,
@@ -64,6 +66,26 @@ Output in `./out/`:
 `$PAGE_CACHE_DIR/<project>/pages/<domain>.json` (default `./cache/…`) and never fetched again unless
 `--refresh`; dead domains are remembered in the ledger and skipped. Use `--project NAME` to keep
 separate lists apart.
+
+## Is the company alive? Three checks
+
+Run on every domain after the crawl (skip all with `--no-checks`), stored in the page record under `checks`,
+so a re-run never pays twice:
+
+| column | what | cost |
+|---|---|---|
+| `mx` | `no-mx` (cannot receive email: treat as dead) · `google` · `microsoft` · `gateway` (Proofpoint, Mimecast…: mail to a person is filtered hard, the company is fine) · `other` · `dns-unknown` (DNS did not answer: retried next run, never read as no-mx) | $0, needs `dig` |
+| `copyright_year` | newest © year in the homepage footer, blank = none. An old year (≤ 2-3 years back) flags an abandoned site | $0 |
+| `page_status` | `real` · `thin` (loads, no real description) · `error` (error page or bot wall) · `dead` (parked / for sale, closed or acquired, hacked or spam, not a company, adult / gambling). `page_kind` says which | ~$0.10 / 1,000 pages, needs `OPENROUTER_API_KEY`; `--no-jev` skips |
+
+The MX check also runs on domains whose website never loaded: a dead site with a live mail server is usually
+a live company. `page_status` judges page HEALTH only, not whether the company fits your offer.
+
+**How good is `page_status`?** It is a Jev decision model (`typesafe/jev-1.14-20261014`, 4 questions),
+built to replace an LLM prompt that cost 8× more. On 451 labelled pages: **89% correct vs the LLM's 92%**
+(held-out slice, n=175, ±~5 pts), with only ~1% of real sites called dead. Its main miss: a page that is
+only a title and menus can come back `real` instead of `thin`. Do not edit the questions in
+`page_status_spec.py` without re-labelling: the thresholds were fitted to them.
 
 ## The page cache — for your own LLM pass or extraction later
 
