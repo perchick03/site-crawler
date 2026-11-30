@@ -44,6 +44,9 @@ site-crawler crawl domains.csv                    # page text + company details
 site-crawler crawl domains.csv --find-people      # also open about/team/contact pages for people
 site-crawler crawl domains.txt --free-only        # $0: plain fetch only
 site-crawler crawl domains.csv --pages 5          # + up to 5 more of each site's own pages (services, pricing…)
+site-crawler crawl domains.csv --pages-for "case-studies,clients;pricing"   # open THOSE page kinds, keep their text
+site-crawler crawl domains.csv --find-people --top 3                        # people.csv: 3 best decision-makers per site
+site-crawler crawl domains.csv --find-people --rank-first "operations,logistics"  # your titles outrank the CEO
 site-crawler crawl domains.csv --find-people --skip tavily-extract   # people runs: Tavily finds no people
 site-crawler show acme.com                        # the cached text of one site (--json for everything)
 site-crawler report                               # per-engine win rate / latency over all runs
@@ -57,7 +60,7 @@ Output in `./out/`:
 | file | one row per | columns |
 |---|---|---|
 | `companies.csv` | domain | status, page_status, page_kind, mx, copyright_year, engines tried, pages fetched, company_name, description, business_type, emails (general inboxes), phone, linkedin / facebook / instagram, people count, page text |
-| `people.csv` | person found | domain, first_name, last_name, title, email, linkedin, found_on (page), source |
+| `people.csv` | person found, best decision-maker first | domain, rank, first_name, last_name, title, email, linkedin, found_on (page), source |
 
 `status` is `ok` or why it failed: `dns_dead`, `http_error_404`, `parked`, `bot_check_page`,
 `exhausted: <last failure>` (every engine tried), … — the full list is `core.Status`.
@@ -113,6 +116,13 @@ for f in pathlib.Path("cache/default/pages").glob("*.json"):
     text = page_record.record_text(rec)        # -> your LLM prompt
 ```
 
+**`--pages-for "case-studies,clients;pricing"`** opens the page KINDS you name on each site and keeps their
+text as `evidence-<kind>` pages (`;` between kinds, `,` between alternative paths for one kind). It uses the
+links the homepage offers first, then one guessed path per kind, at most `--pages-budget` (3) fetches per
+site, free (plain fetch). A kind already tried on a site is remembered and not fetched again. Use it when
+your filter or your copy needs one specific page (deals, listings, case studies, pricing). Sites only
+Jina/Tavily could read may not open on a plain fetch.
+
 **`--pages N`** follows up to N of the homepage's own links, in page order (so the menu comes
 first): same site only, no files (pdf/images), no deep paths like blog posts, stops if the host
 starts timing out. It works on the free tier and both Jina tiers; a Tavily-recovered site gets its
@@ -123,9 +133,17 @@ homepage only. On Jina every extra page is billed (~770 tokens, ~$0.00004 each).
 
 ## What the people list is (and isn't)
 
+**Ranked by buying authority** (`rank`, lower is better): your `--rank-first` terms (0, 1, …) · 10 owner /
+founder / C-suite / partner / VP · 20 director / head · 30 manager · 40 another title · 50 no title ·
+`never` = a title that never buys (intern, cashier, driver, executive assistant…, sorted last and dropped by
+`--top`). Abbreviations and other languages are normalised (`CTO` = `Chief Technology Officer`,
+`Propietario` = owner), and "Product Owner" / "Business Partner" are not counted as owners. The same rule
+picks who we contact in our own pipeline.
+
 People come from the page itself, no LLM: schema.org `Person` data, team-grid layouts (name with
 the role next to it), `mailto:` links matched strictly to a name (`jane@acme.com` next to
-"Jane Roe"). It is **raw evidence** — expect some noise on busy pages (a heading read as a name, a
+"Jane Roe"). It is **raw evidence** — expect some noise on busy pages (a heading read as a name, which can rank
+high when its "title" contains President; a
 regulator's email in a footer). Filter it before you send anything: require a first name, drop
 emails on other domains, and verify emails before use.
 

@@ -214,3 +214,228 @@ def same_person(a: str, b: str) -> bool:
     grounding and by ``people_from_cache``'s cross-source merge."""
     ta, tb = name_tokens(a), name_tokens(b)
     return bool(ta and tb) and ta[-1] == tb[-1] and ta[0][0] == tb[0][0]
+
+
+# ── decision-maker ranking (ported verbatim from the lead pipeline's predicates) ──
+
+_SENIOR_PATTERN = re.compile(
+    r"\b(?:owner|founder|co[- ]?founder|ceo|coo|cmo|cfo|cto|cio|cro|"
+    r"president|vp|vice[- ]?president|chairman|chairwoman|chair|"
+    r"director|head|chief|principal|partner|executive|"
+    r"managing|manager|md|proprietor|entrepreneur|titolare|"
+    r"advisor|adviser|consultant|designer|specialist|expert|planner|"
+    r"agent|professional|strategist|architect|curator)\b",
+    re.IGNORECASE,
+)
+
+_HARD_JUNIOR_PATTERN = re.compile(
+    r"\b(?:intern|trainee|apprentice|student|volunteer|receptionist|secretary|"
+    # not employed → cannot hold budget in ANY niche; same class as the four above.
+    r"retired|unemployed|open\s+to\s+work|seeking\s+(?:work|employment|opportunit\w*))\b",
+    re.IGNORECASE,
+)
+
+_SOFT_JUNIOR_PATTERN = re.compile(
+    r"\b(?:junior|jr\.?|assistant|coordinator|associate|analyst|clerk)\b",
+    re.IGNORECASE,
+)
+
+_EXECUTIVE_ASSISTANT_PATTERN = re.compile(r"\bexecutive\s+assistant\b", re.IGNORECASE)
+
+# ── title normalization (see normalize_title) ────────────────────────────────
+
+# Abbreviation → canonical phrase, expanded token-wise so a caller's term and a lead's
+# title meet in ONE form: 'CTO' and 'Chief Technology Officer' both become
+# 'chief technology officer', so either one matches the other.
+# ⚠️ 'md' is deliberately ABSENT — it is Medical Doctor far more often than Managing
+#    Director (861 rows in the 9-niche corpus, all physicians); mapping it would promote
+#    every doctor to director rank. Same reason 'it' is absent (the pronoun collides).
+_ABBREV: dict[str, str] = {
+    "ceo": "chief executive officer", "coo": "chief operating officer",
+    "cfo": "chief financial officer", "cto": "chief technology officer",
+    "cio": "chief information officer", "cmo": "chief marketing officer",
+    "cro": "chief revenue officer", "cpo": "chief product officer",
+    "cso": "chief officer", "cxo": "chief officer", "chro": "chief human resources officer",
+    "vp": "vice president", "evp": "executive vice president",
+    "svp": "senior vice president", "gm": "general manager",
+    "mgr": "manager", "dir": "director", "pres": "president", "exec": "executive",
+    "supt": "superintendent", "supv": "supervisor", "asst": "assistant",
+    "admin": "administrative", "sr": "senior", "snr": "senior", "jr": "junior",
+    "ops": "operations", "hr": "human resources", "mktg": "marketing",
+    "eng": "engineering", "chmn": "chairman", "svcs": "services",
+    # Non-English heads-of-business. Measured in the corpus (our EU + LATAM pulls),
+    # where they scored 40 'unranked' and sailed past every filter. Token-wise, so
+    # 'gerente general' → 'manager general' (tier 30) — conservative, not exact.
+    # ⚠️ 'chef' is deliberately ABSENT: French for 'head' but ALSO a literal cook
+    #    (1,670 corpus rows, mostly kitchens) — and 'cook' is a never-contact title.
+    "propietario": "owner", "proprietario": "owner", "propriétaire": "owner",
+    "proprietaire": "owner", "titolare": "owner", "inhaber": "owner",
+    "eigenaar": "owner", "dueno": "owner", "dueño": "owner",
+    "gerente": "manager", "jefe": "head", "responsable": "manager",
+    "directeur": "director", "direttore": "director", "direccion": "director",
+    "geschaftsfuhrer": "managing director", "zaakvoerder": "managing director",
+    "amministratore": "managing director",
+    "presidente": "president", "president": "president",
+    "fundador": "founder", "fondatore": "founder", "fondateur": "founder",
+    "grunder": "founder", "socio": "partner",
+}
+
+# Phrases where a senior WORD is not a senior ROLE. Deleted before tier matching only —
+# a 'Product Owner' is a scrum role, an 'HR Business Partner' is an IC. Measured: 2,340
+# corpus rows (Product Owner alone is 452) were ranking as owner/C-suite.
+# Priority terms still see the FULL title, so `decision_makers: ["product owner"]` works.
+_FALSE_SENIOR = re.compile(
+    r"\b(?:product|service|services|program|programme|system|platform|process|data|"
+    r"feature|engagement|technical|security|risk|portfolio|backlog|application|"
+    r"delivery|solution|project|content|domain|value\s+stream|p\s*l)\s+owner\b"
+    r"|\bbusiness\s+partner\b",
+    re.IGNORECASE,
+)
+
+# Whole-string placeholders that are NOT a title. Exporters write these literally;
+# without this they score 40 ('titled but unranked') and are kept — 1,948 rows of the
+# literal string 'NULL' in the corpus.
+_JUNK_TITLES: frozenset[str] = frozenset({
+    "", "null", "none", "n a", "na", "nan", "nil", "unknown", "unspecified",
+    "not applicable", "not available", "tbd", "test", "x", "xx", "xxx", "no title",
+    # link / widget text a scraper or QuickEnrich's census stored as the title (2026-10-04: 'Profile' on 4 of 69 Maps people)
+    "profile", "view profile", "my profile", "bio", "view bio", "read more", "learn more", "call me", "contact me",
+    "email me", "our agents", "our team", "meet the team",
+})
+
+_NON_ALNUM = re.compile(r"[^a-z0-9]+")
+
+
+def normalize_title(title: str) -> str:
+    """Canonical form of a job title: lowercase · punctuation → space · abbreviations
+    expanded · placeholders → ``""``.
+
+    Every title-matching path runs through this, on BOTH sides of the comparison, so
+    ``CTO`` == ``Chief Technology Officer``, ``Co-Founder`` == ``Cofounder`` ==
+    ``Co Founder``, ``C.T.O.`` == ``CTO``, ``VP of Ops`` == ``Vice President of
+    Operations``. Without it a caller term is ``re.escape``-d against the raw string and
+    none of those pairs match.
+
+    Doubles as the ``seniority_level`` normalizer — that column carries the same drift
+    (``C-Suite`` / ``c_suite`` / ``csuite``).
+    """
+    t = str(title or "").lower().replace(".", "")      # 'c.t.o.' → 'cto', 'sr.' → 'sr'
+    # Fold accents to ASCII BEFORE stripping punctuation, or 'Président' becomes the
+    # two junk tokens 'pr sident' and scores 40. 2,369 corpus rows carry non-ASCII.
+    t = fold_accents(t)
+    t = _NON_ALNUM.sub(" ", t).strip()
+    t = " ".join(_ABBREV.get(w, w) for w in t.split())
+    # 'cofounder' → 'co founder' so the existing `co[-\s]?founder` patterns still fire
+    t = re.sub(r"\bco(founder|owner|ceo|president|chair\w*)\b", r"co \1", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return "" if t in _JUNK_TITLES else t
+
+
+def decision_maker_terms(raw) -> tuple[str, ...]:
+    """Normalize a config's decision-maker list into ordered match terms.
+
+    Accepts a YAML list (``["founder", "Coordination Manager"]``) or a comma string
+    (``"founder, Coordination Manager"``) — both shapes appear in existing pipelines.
+    Order is preserved: it IS the priority.
+    """
+    if raw is None:
+        return ()
+    items = raw if isinstance(raw, (list, tuple)) else str(raw).split(",")
+    out = [normalize_title(x) for x in items]
+    return tuple(x for x in out if x)
+
+
+# ── decision-maker ranking (see rank_decision_maker) ──────────────────────────
+
+# Universal non-buyers: the retail/service floor. A B2B purchase decision never sits
+# with a cashier, in ANY niche — which is what earns these a place in the global rule.
+# Contrast `sales`/`finance`/`hr`: noise for a freight campaign but the literal ICP for
+# a fractional-CFO offer, so those stay per-pipeline `also_park`, never global.
+_NEVER_TITLE_PATTERN = re.compile(
+    r"\b(?:server|waiter|waitress|cashier|barista|bartender|busser|dishwasher|"
+    r"host|hostess|line\s+cook|prep\s+cook|cook|crew\s*member|crew|"
+    r"delivery\s+driver|driver|courier|janitor|custodian|cleaner|housekeep\w*|"
+    r"security\s+guard|valet|greeter|stocker|bagger|packer|picker|"
+    r"cart\s+attendant|team\s+member|sales\s+associate)\b",
+    re.IGNORECASE,
+)
+
+# Buying-authority tiers, best first. Checked in order; first match wins.
+_RANK_TIERS: tuple[tuple[int, re.Pattern], ...] = (
+    (10, re.compile(r"\b(?:owner|founder|co[-\s]?founder|proprietor|principal|partner|"
+                    r"ceo|coo|cfo|cto|cio|cmo|cro|cso|chief|president|"
+                    r"vp|vice[-\s]?president|evp|svp|chairman|chairwoman)\b", re.IGNORECASE)),
+    (20, re.compile(r"\b(?:director|head|superintendent|general\s+manager|gm)\b", re.IGNORECASE)),
+    (30, re.compile(r"\b(?:manager|managing|supervisor|foreman|controller)\b", re.IGNORECASE)),
+)
+
+# `seniority_level` fallback, used only when the TITLE yields no rank — sources differ
+# on which of the two columns they populate (AI-Ark fills both; Apollo fills neither).
+# Keys are stored NORMALIZED (`normalize_title`), so 'C-Suite' / 'c_suite' / 'csuite'
+# all collapse to one entry and the lookup below can't miss on punctuation drift.
+_SENIORITY_RANK: dict[str, int] = {normalize_title(k): v for k, v in {
+    "owner": 10, "founder": 10, "partner": 10, "c_suite": 10, "csuite": 10,
+    "c-suite": 10, "c-level": 10, "clevel": 10, "cxo": 10, "executive": 10,
+    "vp": 10, "vice president": 10, "evp": 10, "svp": 10,
+    "director": 20, "head": 20,
+    "manager": 30, "management": 30, "supervisor": 30,
+    "senior": 40, "mid": 40, "mid-level": 40, "staff": 40, "individual contributor": 40,
+}.items()}
+_SENIORITY_NEVER = frozenset(normalize_title(k) for k in
+                             {"entry", "entry-level", "junior", "intern", "internship",
+                              "trainee", "training"})
+
+# Assigned to a contact carrying neither a title nor a seniority. Kept (the pipeline's
+# non-decision-maker stage does NOT park a blank title, so dropping it here would make
+# discovery stricter than the pipeline) but ranked last, so it is only ever taken when
+# nothing better exists on the domain.
+_RANK_UNKNOWN = 50
+_RANK_TITLED_UNRANKED = 40
+
+
+def rank_decision_maker(title: str, seniority: str = "",
+                        priority_terms: tuple[str, ...] = ()) -> int | None:
+    """Buying-authority rank for one contact. **Lower is better; None means never contact.**
+
+    Scale: ``0..len(priority_terms)-1`` caller terms · ``10`` owner/C-suite ·
+    ``20`` director/head · ``30`` manager · ``40`` titled but unranked · ``50`` no title.
+
+    ``priority_terms`` are matched before the base tiers and in the order given, so a
+    caller can lift 'logistics' above a CEO for a freight campaign without loosening the
+    global rule for every other niche. They cannot resurrect a hard-junior or a
+    retail-floor title — 'Supply Chain Intern' stays ``None`` however you rank it.
+
+    ``seniority`` is the ``seniority_level`` column and is a FALLBACK only: it is read
+    when the title yields no rank, never to override one.
+
+    Both sides are run through ``normalize_title`` first, so casing, punctuation and
+    abbreviations can't cause a miss — pass terms through ``decision_maker_terms``.
+    """
+    t = normalize_title(title)
+    s = normalize_title(seniority)
+
+    if t:
+        if _EXECUTIVE_ASSISTANT_PATTERN.search(t) or _HARD_JUNIOR_PATTERN.search(t):
+            return None
+        if _NEVER_TITLE_PATTERN.search(t):
+            return None
+        for i, term in enumerate(priority_terms):
+            term = normalize_title(term)     # idempotent; tolerates a raw term
+            if term and re.search(rf"\b{re.escape(term)}\b", t):
+                return i
+        # Tiers see the title with false-senior phrases removed, so 'Product Owner'
+        # falls through to unranked while 'VP - Product Owner' still ranks on the VP.
+        tiered = _FALSE_SENIOR.sub(" ", t)
+        for score, pat in _RANK_TIERS:
+            if pat.search(tiered):
+                return score
+        if _SOFT_JUNIOR_PATTERN.search(t) and not _SENIOR_PATTERN.search(t):
+            return None
+
+    if s:
+        if s in _SENIORITY_NEVER:
+            return None
+        if s in _SENIORITY_RANK:
+            return _SENIORITY_RANK[s]
+
+    return _RANK_TITLED_UNRANKED if t else _RANK_UNKNOWN
